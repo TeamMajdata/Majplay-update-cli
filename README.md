@@ -2,7 +2,8 @@
 
 一个单文件 PowerShell 更新器：自动检查 [TeamMajdata/MajdataPlay](https://github.com/TeamMajdata/MajdataPlay/releases) 的 **稳定版 / nightly**，有新版本时下载、校验、覆盖安装，然后启动游戏。
 
-- 优先使用系统代理；没有可用系统代理时自动走 `gh-proxy.org` 等 GitHub 镜像；最后才尝试直连。
+- 优先使用系统代理；简体中文系统会再加 `gh-proxy.org` 等 GitHub 镜像；其他语言直接连 GitHub。
+- **界面语言自动跟随系统**：简体中文 → 中文界面，其它语言 → 英文界面；可用 `-Language` 覆盖。
 - 默认只覆盖游戏程序文件，**保留 `MajdataPlay_Data\StreamingAssets` 中已存在的文件**；新文件仍会补齐。加 `-OverwriteStreamingAssets` 才会覆盖。
 - 默认在竖屏 16:9 显示器上绘制全屏 GUI（白色背景、天蓝色文字）：圆直径等于屏幕宽度（1080×1920 上为 1080 px，4K 及其他 9:16 分辨率按比例缩放），所有输出都放在圆内；不满足条件时自动回退到命令行。
 - 更新完成后自动启动 `MajdataPlay.exe`，核验游戏窗口已出现并置于前台后再退出。
@@ -141,7 +142,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-MajdataPlay.ps1
 
 ## 更新判定
 
-版本信息优先从 GitHub 的 Atom feed 获取，失败时再请求 API；资源列表从 releases 的 assets 页面获取，页面不可用时会尝试 API 资源信息，最后才使用约定的 Windows 包文件名。
+**Stable** 以 GitHub 的 `releases/latest` 为准，不再简单取“版本号最高的 tag”：
+
+1. 请求 `api.github.com/.../releases/latest`，一次就能拿到 tag、版本名、commit、资源名、大小和 SHA256；
+2. 取不到时（限流、被墙）用网页 `github.com/.../releases/latest` 的 301/302 跳转解析出 tag，再通过 Atom feed 补齐版本信息；
+3. 以上都不可用时，才回退到“按版本号取最高 vX.Y.Z”的旧逻辑。
+
+不管走哪条路径，都会确认该版本**确实带 Windows 包**（`MajdataPlay-StandaloneWindows64*.zip`）：
+
+- 资源页面或 API 显示没有 Windows 包时，视为该版本未发布完成，自动跳过并尝试更早的稳定版（曾出现过只有源码包、没有安装包的 release，旧逻辑会因此每次下载都 404）。
+- 约定的包文件名（`MajdataPlay-StandaloneWindows64-nightly.zip`）只作为最后兜底，并且会先发 HEAD 确认文件真实存在，不会再用一个不存在的地址下载。
+
+**Nightly** 仍从 Atom feed 取 `nightly` 发布；资源列表从 assets 页面获取，页面不可用时再尝试 API 资源信息和 HEAD 确认。
 
 本地版本从以下位置读取：
 
@@ -161,14 +173,35 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Update-MajdataPlay.ps1
 请求按以下顺序尝试：
 
 1. **系统代理**：读取 WinINET（Internet 选项）的 `ProxyEnable` / `ProxyServer`，支持 PAC、`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 环境变量。
-2. **镜像**：默认依次为
+2. **镜像（仅简体中文界面）**：默认依次为
    - `https://gh-proxy.org`
    - `https://ghproxy.net`
    - `https://gh-proxy.com`
    - `https://github.moeyy.xyz`
 3. **直连**：以上都失败时尝试。
 
-`-Proxy` 可以指定代理并跳过自动检测；`-NoProxy` 完全禁用代理；`-NoMirror` 禁用镜像。镜像只影响下载线路，安装内容仍然来自 Release 中的 Windows 包。
+镜像只在界面语言为简体中文时使用：系统语言不是简体中文时，脚本直接连 GitHub（不浪费 20 秒去试一个用不上的镜像）。显式传 `-Mirror` 会重新启用镜像，`-NoMirror` 则始终禁用。
+
+`-Proxy` 可以指定代理并跳过自动检测；`-NoProxy` 完全禁用代理。镜像只影响下载线路，安装内容仍然来自 Release 中的 Windows 包。
+
+## 界面语言
+
+默认 `-Language Auto`，按 Windows 的界面语言判断：
+
+| 系统界面语言 | 界面 | 镜像线路 |
+| --- | --- | --- |
+| 简体中文（`zh-CN`、`zh-SG` 等） | 中文 | 使用 |
+| 繁体中文、英语、日语等其它语言 | 英文 | 不使用，直接连 GitHub |
+
+手动覆盖：
+
+```powershell
+.\Update-MajdataPlay.ps1 -Language en        # 英文界面，直连
+.\Update-MajdataPlay.ps1 -Language zh-Hans   # 中文界面，使用镜像
+.\Update-MajdataPlay.ps1 -Language en -Mirror 'https://gh-proxy.org'  # 英文界面但仍走镜像
+```
+
+日志文件（`majdataplay-updater.log`）始终是中文诊断信息，方便反馈问题；只有界面会本地化。
 
 ## StreamingAssets 的处理
 
@@ -214,7 +247,7 @@ MajdataPlay_Data\StreamingAssets\
 - 版本号来自脚本顶部的标记：
 
   ```powershell
-  # MAJDATA_UPDATER_VERSION: 1.2.3
+  # MAJDATA_UPDATER_VERSION: 1.2.4
   ```
 
 - 只有远程版本**高于**当前版本时才会替换。
@@ -273,6 +306,7 @@ MajdataPlay_Data\StreamingAssets\
 | `-NoGui` | 强制命令行 |
 | `-MonitorIndex <int>` | 指定 GUI 显示器索引，`-1` 为自动 |
 | `-StopRunningGame` | 安装前关闭正在运行的游戏 |
+| `-Language Auto\|zh-Hans\|en` | 界面语言；`Auto` 跟随系统（非简体中文 → 英文且不走镜像） |
 | `-SelfUpdateUrl <url>` | 自定义更新器脚本源 |
 | `-SkipSelfUpdate` | 本次跳过更新器自更新 |
 | `-LogPath <path>` | 自定义日志路径 |

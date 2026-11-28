@@ -1,5 +1,5 @@
 ﻿#requires -Version 5.1
-# MAJDATA_UPDATER_VERSION: 1.2.3
+# MAJDATA_UPDATER_VERSION: 1.2.4
 <#
 .SYNOPSIS
     MajdataPlay one-click updater for Windows.
@@ -15,8 +15,14 @@
 
     Network:
       * A configured system proxy (WinINET / PAC / HTTPS_PROXY) is always tried first.
-      * If no working system proxy exists, GitHub mirrors such as gh-proxy.org are used.
-      * A direct connection is kept as the last resort.
+      * GitHub mirrors such as gh-proxy.org are only used when the interface
+        language is Simplified Chinese, or when -Mirror is given explicitly.
+      * Every other language downloads straight from GitHub; a direct
+        connection is the last resort in all cases.
+
+    Language:
+      * The interface follows the Windows UI language: Simplified Chinese gets
+        Chinese, everything else gets English. Use -Language to override.
 
     StreamingAssets:
       * Existing files below MajdataPlay_Data\StreamingAssets are preserved by default.
@@ -30,7 +36,10 @@
       * Use -NoGui to force the command line.
 
 .PARAMETER Channel
-    Stable selects the newest non-prerelease release.
+    Stable selects the release GitHub marks as "latest" (releases/latest),
+    which is normally the newest published stable release. If that cannot be
+    resolved, the newest vX.Y.Z release that actually ships a Windows package
+    is used.
     Nightly selects the rolling "nightly" release.
     When omitted, the saved setting is used. On a first run without game files,
     choose the channel in the boot menu; if skipped, Stable is used.
@@ -48,6 +57,9 @@
 
 .PARAMETER Mirror
     GitHub mirror prefixes used when the system proxy is unavailable.
+    Mirrors are skipped unless the interface language is Simplified Chinese or
+    this parameter is given explicitly, so passing -Mirror re-enables them on
+    an English system.
     Pass -Mirror @() -NoMirror to disable mirrors.
 
 .PARAMETER NoMirror
@@ -71,6 +83,13 @@
 
 .PARAMETER NoGui
     Force command-line output even on a portrait 16:9 display.
+
+.PARAMETER Language
+    Interface language: Auto (default), zh-Hans or en.
+    Auto uses the Windows UI language. Only Simplified Chinese systems get the
+    Chinese interface and the GitHub mirrors; every other language gets the
+    English interface and downloads directly from GitHub (unless -Mirror is
+    given explicitly).
 
 .PARAMETER MonitorIndex
     Zero-based monitor index for the GUI. Default -1 = automatic. The selected
@@ -146,19 +165,24 @@ param(
 
     [switch]$SkipBootMenu,
 
+    [ValidateSet('Auto', 'zh-Hans', 'en')]
+    [string]$Language = 'Auto',
+
     [string]$LogPath
 )
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$script:UpdaterVersion = '1.2.3'
+$script:UpdaterVersion = '1.2.4'
 $script:UpdaterRepository = 'TeamMajdata/Majplay-update-cli'
 $script:DefaultSelfUpdateUrl = 'https://github.com/TeamMajdata/Majplay-update-cli/raw/refs/heads/main/Update-MajdataPlay.ps1'
 $script:Repository = 'TeamMajdata/MajdataPlay'
 $script:ReleasePage = 'https://github.com/TeamMajdata/MajdataPlay/releases'
 $script:AtomUrl = 'https://github.com/TeamMajdata/MajdataPlay/releases.atom'
 $script:ApiUrl = 'https://api.github.com/repos/TeamMajdata/MajdataPlay/releases?per_page=30'
+$script:LatestApiUrl = 'https://api.github.com/repos/TeamMajdata/MajdataPlay/releases/latest'
+$script:LatestPageUrl = 'https://github.com/TeamMajdata/MajdataPlay/releases/latest'
 $script:WindowsAssetPattern = '^MajdataPlay-StandaloneWindows64.*\.zip$'
 $script:UserAgent = "MajdataPlay-Updater/$($script:UpdaterVersion) (+https://github.com/TeamMajdata/MajdataPlay)"
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -204,11 +228,208 @@ $script:UiState = [hashtable]::Synchronized(@{
 })
 
 # ---------------------------------------------------------------------------
+# Interface language
+#   Messages are keyed by their Simplified Chinese text, so existing call sites
+#   stay readable and any untranslated string simply falls back to Chinese.
+#   The log file keeps Chinese diagnostics; only the interface is localized.
+# ---------------------------------------------------------------------------
+$script:Lang = 'zh-Hans'
+$script:UseMirrors = $true
+
+$script:TextEn = @{
+    # Phases
+    '准备'                       = 'Starting'
+    '检查代理'                   = 'Checking proxy'
+    '检查更新器'                 = 'Checking updater'
+    '检查更新'                   = 'Checking for updates'
+    '下载更新'                   = 'Downloading'
+    '校验下载'                   = 'Verifying download'
+    '解压更新'                   = 'Extracting'
+    '安装更新'                   = 'Installing'
+    '更新完成'                   = 'Update complete'
+    '更新失败'                   = 'Update failed'
+    '已取消'                     = 'Cancelled'
+    '发现新版本'                 = 'Update available'
+    '已是最新版本'               = 'Up to date'
+    '更新器已更新'               = 'Updater updated'
+
+    # Status / detail messages
+    '更新器'                     = 'Updater'
+    '请稍候...'                  = 'Please wait...'
+    '正在初始化更新器...'        = 'Initializing the updater...'
+    '正在检查系统代理...'        = 'Checking the system proxy...'
+    '正在检查更新器自身...'      = 'Checking for updater updates...'
+    '正在获取最新 {0} 版本...'   = 'Fetching the latest {0} build...'
+    '正在下载 {0}...'            = 'Downloading {0}...'
+    '正在从 {0} 下载...'         = 'Downloading from {0}...'
+    '发现已下载的更新包，跳过下载。' = 'Found a downloaded package; skipping the download.'
+    '正在校验更新包完整性...'    = 'Verifying the package integrity...'
+    '正在解压更新包...'          = 'Extracting the package...'
+    '正在安装文件...'            = 'Installing files...'
+    '正在关闭正在运行的 MajdataPlay...' = 'Closing the running MajdataPlay...'
+    '正在取消，请稍候...'        = 'Cancelling, please wait...'
+    '等待当前操作结束'           = 'Waiting for the current operation to finish'
+    '失败'                       = 'Failed'
+    '按 Esc 退出'                = 'Press Esc to exit'
+    '按 Esc 取消更新'            = 'Press Esc to cancel the update'
+    '即将启动游戏'               = 'Starting the game'
+    '正在重启...'                = 'Restarting...'
+    '更新已取消。'               = 'Update cancelled.'
+    '未修改游戏文件。'           = 'No game files were modified.'
+    '请查看日志了解详细原因。'   = 'See the log for details.'
+    '日志: '                     = 'Log: '
+    '更新包下载完成。'           = 'Package download complete.'
+    'latest 页面: '              = 'releases/latest page: '
+    '版本 {0} 没有 Windows 包'   = 'Release {0} has no Windows package'
+    '{0}（第 {1} 次）: {2}'      = '{0} (attempt {1}): {2}'
+    '环境变量 '                  = 'Env '
+    'MajdataPlay 已更新到 {0}。' = 'MajdataPlay updated to {0}.'
+    '线路: '                     = 'Route: '
+    '本地 {0}  →  远程 {1}'     = 'Local {0}  →  remote {1}'
+    '本地未安装  →  远程 {0}'    = 'Not installed  →  remote {0}'
+    '远程版本 {0}'               = 'Remote version {0}'
+    '远程 {0}'                   = 'Remote {0}'
+    '远程 {0}，资源 {1}'         = 'Remote {0}, asset {1}'
+    '当前 {0}'                   = 'Current {0}'
+    '已更新到 {0}'               = 'Updated to {0}'
+    '，保留 {0} 个 StreamingAssets 文件' = ', {0} StreamingAssets files kept'
+    '新版本 {0}'                 = 'New version {0}'
+    '  通道: {0}    安装目录: {1}' = '  Channel: {0}    Install dir: {1}'
+    '  选择启动项，或切换更新通道' = '  Select a boot entry or switch the update channel'
+    '  请选择启动项'              = '  Select a boot entry'
+    '请选择启动项'               = 'Select a boot entry'
+    '  Enter / C 确认'            = '  Enter / C to confirm'
+    'Enter / C 确认'              = 'Enter / C to confirm'
+    '  ↑/↓ 选择   Enter/C 确认   Esc 跳过' = '  ↑/↓ select   Enter/C confirm   Esc skip'
+    '  {0:N0} 秒后自动继续'       = '  Continuing in {0:N0} s'
+    '{0:N0} 秒后自动继续'         = 'Continuing in {0:N0} s'
+    '↑/↓ 选择   Enter/C 确认   Esc 跳过' = '↑/↓ select   Enter/C confirm   Esc skip'
+    '{0} / {1} 个文件'           = '{0} / {1} files'
+    '已复制 {0}，StreamingAssets 跳过 {1}' = 'Copied {0}, StreamingAssets skipped {1}'
+    '已复制 {0}，跳过 {1}'       = 'Copied {0}, skipped {1}'
+    '更新器已是最新版本 {0}。'   = 'The updater is up to date ({0}).'
+    '更新器已从 {0} 更新到 {1}。' = 'Updater updated from {0} to {1}.'
+
+    # Boot menu entries
+    '稳定版 Stable'              = 'Stable'
+    '（默认）'                   = ' (default)'
+    '测试模式'                   = 'Test mode'
+    '指定代理'                   = 'Proxy'
+    '系统代理'                   = 'System proxy'
+    '镜像 '                      = 'Mirror '
+    '直连'                       = 'Direct'
+    '下载'                       = 'Download'
+    '解压'                       = 'Extract'
+    '安装'                       = 'Install'
+    '下载/解压'                  = 'Download/extract'
+
+    # Update decision reasons
+    '指定了 -Force，强制重新安装。' = '-Force was specified; reinstalling.'
+    '安装记录与远程版本一致。'   = 'The install record matches the remote release.'
+    '未检测到本地版本，需要首次安装。' = 'No local installation found; first install.'
+    '无法比较稳定版版本号。'     = 'Cannot compare stable versions.'
+    '发现新版本 {0}（本地 {1}）。' = 'New version {0} available (local {1}).'
+    '本地版本 {0} 高于稳定版 {1}，可能正在使用 nightly；如需切换通道请加 -Force。' = 'Local version {0} is newer than stable {1} (probably nightly); add -Force to switch.'
+    '同一版本号有新的重新构建。' = 'A new rebuild of the same version is available.'
+    '已是最新稳定版 {0}。'       = 'Already on the latest stable {0}.'
+    'nightly 已是最新构建（{0}）。' = 'Nightly is up to date ({0}).'
+    '发现新的 nightly 构建 {0}。' = 'New nightly build {0} available.'
+
+    # Errors
+    '用户已取消更新。'           = 'Update cancelled by the user.'
+    '安装路径是一个文件，而不是文件夹: {0}' = 'The install path is a file, not a folder: {0}'
+    '无效的更新通道: {0}'        = 'Invalid update channel: {0}'
+    '无法解析代理地址: {0}'      = 'Cannot parse the proxy address: {0}'
+    '无法访问 {0}。'             = 'Cannot reach {0}.'
+    '无法确定当前更新器脚本路径。' = 'Cannot determine the updater script path.'
+    '远程更新器内容为空或长度异常。' = 'The remote updater is empty or has an unexpected length.'
+    '远程更新器缺少 #requires -Version 5.1，已拒绝替换。' = 'The remote updater lacks #requires -Version 5.1; replacement refused.'
+    '无法从远程脚本读取更新器版本。' = 'Cannot read the updater version from the remote script.'
+    '远程更新器语法无效: '       = 'The remote updater has invalid syntax: '
+    'GitHub Atom feed 中没有找到发布记录。' = 'No releases found in the GitHub Atom feed.'
+    '没有找到 nightly 发布。'    = 'No nightly release found.'
+    '没有找到稳定的正式版本。'   = 'No stable release found.'
+    'Atom feed 中没有稳定版 {0}。' = 'Stable release {0} is not in the Atom feed.'
+    'GitHub API 没有返回发布记录。' = 'The GitHub API returned no releases.'
+    'releases/latest 没有返回有效数据。' = 'releases/latest returned no usable data.'
+    'releases/latest 指向了草稿或预览版 {0}。' = 'releases/latest points to a draft or pre-release ({0}).'
+    '最新稳定版 {0} 没有 Windows 包。' = 'The latest stable release {0} has no Windows package.'
+    '无法从 releases/latest 页面解析出最新稳定版 tag。' = 'Cannot resolve the latest stable tag from the releases/latest page.'
+    '最新稳定版 {0} 没有可用的 Windows 包。' = 'The latest stable release {0} has no usable Windows package.'
+    '无法获取 MajdataPlay 稳定版信息。请检查代理或镜像设置。' = 'Cannot fetch MajdataPlay stable release information. Check the proxy or mirror settings.'
+    '无法获取 MajdataPlay 版本信息。请检查代理或镜像设置。' = 'Cannot fetch MajdataPlay release information. Check the proxy or mirror settings.'
+    '版本 {0} 没有可用的 Windows 包。' = 'Release {0} has no usable Windows package.'
+    '服务器拒绝了断点续传请求。' = 'The server refused the resume request.'
+    '下载大小不符：期望 {0} 字节，实际 {1} 字节。' = 'Size mismatch: expected {0} bytes, got {1}.'
+    '下载文件大小不正确。'       = 'The downloaded file has the wrong size.'
+    'SHA256 校验失败，文件已损坏。' = 'SHA256 verification failed; the file is corrupted.'
+    '下载的文件不是有效的 ZIP 包。' = 'The downloaded file is not a valid ZIP archive.'
+    '更新包下载失败。'           = 'Package download failed.'
+    'ZIP 包含非法路径: {0}'      = 'The ZIP contains an unsafe path: {0}'
+    '更新包中 MajdataPlay.exe 数量异常（{0} 个）。' = 'Unexpected MajdataPlay.exe count in the package ({0}).'
+    '更新包结构异常：缺少 MajdataPlay_Data 文件夹。' = 'Unexpected package layout: MajdataPlay_Data is missing.'
+    '更新包中没有文件。'         = 'The package contains no files.'
+    '无法覆盖文件，目标位置是一个文件夹: {0}' = 'Cannot overwrite a folder with a file: {0}'
+    '启动菜单窗口启动失败: '     = 'The boot menu window failed to start: '
+    'MajdataPlay 正在运行。请先关闭游戏，或使用 -StopRunningGame 让更新器关闭它。' = 'MajdataPlay is running. Close the game first, or pass -StopRunningGame.'
+    '无法关闭正在运行的 MajdataPlay。' = 'Cannot close the running MajdataPlay.'
+    'MajdataPlay 进程未能启动。' = 'The MajdataPlay process did not start.'
+    'MajdataPlay 启动后未保持运行。' = 'MajdataPlay exited right after starting.'
+    'MajdataPlay 进程已启动，但在 {0} 秒内没有检测到游戏窗口。' = 'MajdataPlay started but no game window appeared within {0} s.'
+    '找不到 MajdataPlay.exe: {0}' = 'Cannot find MajdataPlay.exe: {0}'
+    '无法创建 MajdataPlay 进程。' = 'Cannot create the MajdataPlay process.'
+    '{0}磁盘剩余空间不足：需要约 {1}，可用 {2}。' = 'Not enough free space on {0}: need about {1}, available {2}.'
+    '此更新器仅支持 Windows。'   = 'This updater only supports Windows.'
+    '不能同时指定 -Proxy 和 -NoProxy。' = 'Do not combine -Proxy with -NoProxy.'
+    '安装目录不可写: {0}。请将脚本放到有写权限的目录，或以管理员身份运行。' = 'The install directory is not writable: {0}. Put the script in a writable folder or run as administrator.'
+}
+
+function T {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [object[]]$Values
+    )
+
+    $value = $Text
+    if ($script:Lang -eq 'en') {
+        $translated = $script:TextEn[$Text]
+        if ($null -ne $translated) { $value = [string]$translated }
+    }
+    if ($null -ne $Values -and $Values.Count -gt 0) {
+        try { $value = $value -f $Values } catch { }
+    }
+    return $value
+}
+
+function Resolve-UiLanguage {
+    param([string]$Requested)
+
+    if ($Requested -eq 'zh-Hans') { return 'zh-Hans' }
+    if ($Requested -eq 'en') { return 'en' }
+
+    $names = New-Object System.Collections.Generic.List[string]
+    try { $names.Add([System.Globalization.CultureInfo]::CurrentUICulture.Name) } catch { }
+    try { $names.Add([System.Globalization.CultureInfo]::CurrentCulture.Name) } catch { }
+    try { $names.Add((Get-UICulture).Name) } catch { }
+
+    foreach ($name in $names) {
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        # Traditional Chinese, Japanese, Korean and everything else get English.
+        if ($name -match '^zh-(Hant|TW|HK|MO)') { return 'en' }
+        if ($name -match '^zh($|-)') { return 'zh-Hans' }
+        return 'en'
+    }
+
+    return 'en'
+}
+
+# ---------------------------------------------------------------------------
 # GUI source (runs in its own STA runspace; communicates via $State)
 # ---------------------------------------------------------------------------
 $script:GuiSource = @'
 param(
     [hashtable]$State,
+    [hashtable]$Msg,
     [int]$Left,
     [int]$Top,
     [int]$Width,
@@ -364,14 +585,14 @@ try {
         }
 
         $phase = [string]$State.Phase
-        if ([string]::IsNullOrWhiteSpace($phase)) { $phase = '更新器' }
+        if ([string]::IsNullOrWhiteSpace($phase)) { $phase = $Msg.Updater }
         $message = [string]$State.Message
-        if ([string]::IsNullOrWhiteSpace($message)) { $message = '请稍候...' }
+        if ([string]::IsNullOrWhiteSpace($message)) { $message = $Msg.PleaseWait }
         $detail = [string]$State.Detail
         $hint = [string]$State.Hint
         if ([string]::IsNullOrWhiteSpace($hint)) {
-            if ($State.Finished) { $hint = '按 Esc 退出' }
-            else { $hint = '按 Esc 取消更新' }
+            if ($State.Finished) { $hint = $Msg.EscExit }
+            else { $hint = $Msg.EscCancel }
         }
 
         $textBrush = New-Object System.Drawing.SolidBrush($script:paintState.Text)
@@ -407,7 +628,7 @@ try {
             $g.DrawRectangle($barPen, [single]$barX, [single]$barY, [single]$barWidth, [single]$barHeight)
             $barPen.Dispose()
 
-            $percentText = if ($State.Failed) { '失败' } elseif ($State.Finished -and $State.Success) { '100%' } else { ('{0:N1}%' -f $progress) }
+            $percentText = if ($State.Failed) { $Msg.Failed } elseif ($State.Finished -and $State.Success) { '100%' } else { ('{0:N1}%' -f $progress) }
             $g.DrawString($percentText, $fonts.Small, $accentBrush, [single]$barX, [single]($barY + $barHeight + 8 * $scale))
 
             $speed = [double]$State.Speed
@@ -462,8 +683,8 @@ try {
                 $State.CloseRequested = $true
             } else {
                 $State.CancelRequested = $true
-                $State.Message = '正在取消，请稍候...'
-                $State.Hint = '等待当前操作结束'
+                $State.Message = $Msg.Cancelling
+                $State.Hint = $Msg.CancelWait
             }
             $eventArgs.Handled = $true
         }
@@ -516,6 +737,7 @@ param(
     [object[]]$Items,
     [string]$CurrentEngine,
     [string]$CurrentChannel,
+    [hashtable]$Msg,
     [int]$TimeoutSec,
     [int]$Left,
     [int]$Top,
@@ -646,17 +868,17 @@ try {
             }
 
             if ($TimeoutSec -le 0) {
-                $countdown = '请选择启动项'
+                $countdown = $Msg.BootChoose
             } elseif ($state.Cancelled) {
-                $countdown = 'Enter / C 确认'
+                $countdown = $Msg.BootConfirm
             } else {
                 $remaining = [Math]::Max(0, $TimeoutSec - $state.Watch.Elapsed.TotalSeconds)
-                $countdown = ('{0:N0} 秒后自动继续' -f [Math]::Ceiling($remaining))
+                $countdown = ($Msg.BootCountdown -f [Math]::Ceiling($remaining))
             }
             $countSize = $g.MeasureString($countdown, $countFont)
             $g.DrawString($countdown, $countFont, $titleBrush, [single]($cx - $countSize.Width / 2.0), [single]($cy + $r * 0.56))
 
-            $footer = '↑/↓ 选择   Enter/C 确认   Esc 跳过'
+            $footer = $Msg.BootFooter
             $footerSize = $g.MeasureString($footer, $smallFont)
             $g.DrawString($footer, $smallFont, $mutedBrush, [single]($cx - $footerSize.Width / 2.0), [single]($cy + $r * 0.72))
 
@@ -819,8 +1041,8 @@ function Set-UiStatus {
         Write-Log ("{0} | {1}" -f $Phase, $Message)
         if (-not $script:UseGui) {
             $color = 'Cyan'
-            if ($Phase -match '失败|错误') { $color = 'Red' }
-            elseif ($Phase -match '完成|最新') { $color = 'Green' }
+            if ($Phase -match '失败|错误|Failed|Error|Cancelled') { $color = 'Red' }
+            elseif ($Phase -match '完成|最新|complete|up to date|Updater updated') { $color = 'Green' }
             Write-Host ''
             Write-Host ("[{0}] {1}" -f $Phase, $Message) -ForegroundColor $color
         }
@@ -850,7 +1072,7 @@ function Write-CliProgress {
 
 function Test-Cancellation {
     if ($script:UiState.CancelRequested) {
-        throw (New-Object System.OperationCanceledException('用户已取消更新。'))
+        throw (New-Object System.OperationCanceledException((T '用户已取消更新。')))
     }
 }
 
@@ -878,7 +1100,7 @@ function Resolve-InstallPath {
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
         $resolved = [System.IO.Path]::GetFullPath($ExplicitPath)
         if (Test-Path -LiteralPath $resolved -PathType Leaf) {
-            throw "安装路径是一个文件，而不是文件夹: $resolved"
+            throw (T '安装路径是一个文件，而不是文件夹: {0}' $resolved)
         }
         if (-not (Test-Path -LiteralPath $resolved)) {
             New-Item -ItemType Directory -Path $resolved -Force | Out-Null
@@ -1021,7 +1243,7 @@ function Save-ChannelToState {
     param([string]$SelectedChannel)
 
     $normalized = ConvertTo-ChannelName $SelectedChannel
-    if ($null -eq $normalized) { throw ('无效的更新通道: {0}' -f $SelectedChannel) }
+    if ($null -eq $normalized) { throw ((T '无效的更新通道: {0}') -f $SelectedChannel) }
     Save-StateFields -Fields @{ channel = $normalized.ToLowerInvariant() }
 }
 
@@ -1055,11 +1277,11 @@ function Get-BootMenuItems {
     $items = New-Object System.Collections.Generic.List[object]
     foreach ($id in $script:EngineOptions.Keys) {
         $option = $script:EngineOptions[$id]
-        $label = [string]$option.Label
-        if ($id -eq $script:DefaultEngine) { $label += '（默认）' }
+        $label = T ([string]$option.Label)
+        if ($id -eq $script:DefaultEngine) { $label += (T '（默认）') }
         $items.Add([pscustomobject]@{ Kind = 'engine'; Id = $id; Label = $label })
     }
-    $items.Add([pscustomobject]@{ Kind = 'channel'; Id = 'Stable'; Label = '稳定版 Stable' })
+    $items.Add([pscustomobject]@{ Kind = 'channel'; Id = 'Stable'; Label = (T '稳定版 Stable') })
     $items.Add([pscustomobject]@{ Kind = 'channel'; Id = 'Nightly'; Label = 'Nightly' })
     return $items.ToArray()
 }
@@ -1134,7 +1356,7 @@ function Get-SystemProxyCandidates {
 
     if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
         Add-ProxyValue $Proxy 'explicit'
-        if ($result.Count -eq 0) { throw ('无法解析代理地址: {0}' -f $Proxy) }
+        if ($result.Count -eq 0) { throw ((T '无法解析代理地址: {0}') -f $Proxy) }
         Write-Log '代理检测: 使用 -Proxy 参数。' DEBUG
         return $result.ToArray()
     }
@@ -1186,7 +1408,7 @@ function Get-SystemProxyCandidates {
     foreach ($name in @('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')) {
         $value = [Environment]::GetEnvironmentVariable($name)
         if (-not [string]::IsNullOrWhiteSpace($value)) {
-            Add-ProxyValue $value ('环境变量 ' + $name)
+            Add-ProxyValue $value ((T '环境变量 ') + $name)
         }
     }
 
@@ -1199,7 +1421,7 @@ function Get-Routes {
 
     $routes = New-Object System.Collections.Generic.List[object]
     foreach ($p in $Proxies) {
-        $label = if ($p.Source -eq 'explicit') { '指定代理' } else { '系统代理' }
+        $label = if ($p.Source -eq 'explicit') { T '指定代理' } else { T '系统代理' }
         $routes.Add([pscustomobject]@{
             Name       = ('{0} {1}' -f $label, $p.Display)
             Base       = ''
@@ -1209,7 +1431,9 @@ function Get-Routes {
         })
     }
 
-    if (-not $NoMirror) {
+    # Mirrors only make sense for users behind the GFW, i.e. Simplified Chinese
+    # systems. Other languages go straight to GitHub unless -Mirror was passed.
+    if (-not $NoMirror -and $script:UseMirrors) {
         $seenMirror = @{}
         foreach ($m in $Mirror) {
             if ([string]::IsNullOrWhiteSpace($m)) { continue }
@@ -1219,7 +1443,7 @@ function Get-Routes {
             if ($seenMirror.ContainsKey($key)) { continue }
             $seenMirror[$key] = $true
             $routes.Add([pscustomobject]@{
-                Name       = ('镜像 ' + ([System.Uri]$base).Host)
+                Name       = ((T '镜像 ') + ([System.Uri]$base).Host)
                 Base       = $base
                 Proxy      = $null
                 Credential = $null
@@ -1229,7 +1453,7 @@ function Get-Routes {
     }
 
     $routes.Add([pscustomobject]@{
-        Name       = '直连'
+        Name       = (T '直连')
         Base       = ''
         Proxy      = $null
         Credential = $null
@@ -1292,7 +1516,15 @@ function Invoke-WebText {
             }
             $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
             $text = [System.Text.Encoding]::UTF8.GetString($bytes)
-            return [pscustomobject]@{ Text = $text; Route = $route; Url = $uri }
+            # The final URL differs from $uri when the server redirected (for
+            # example releases/latest -> releases/tag/<tag>).
+            $finalUrl = $uri
+            try {
+                if ($null -ne $response.RequestMessage -and $null -ne $response.RequestMessage.RequestUri) {
+                    $finalUrl = $response.RequestMessage.RequestUri.AbsoluteUri
+                }
+            } catch { }
+            return [pscustomobject]@{ Text = $text; Route = $route; Url = $uri; FinalUrl = $finalUrl }
         } catch {
             $errors.Add(('{0}: {1}' -f $route.Name, $_.Exception.Message))
             Write-Log ("请求失败 [{0}] {1} : {2}" -f $route.Name, $Url, $_.Exception.Message) WARN
@@ -1304,7 +1536,7 @@ function Invoke-WebText {
         }
     }
 
-    throw ("无法访问 {0}。`n{1}" -f $Url, ($errors -join "`n"))
+    throw (((T '无法访问 {0}。') -f $Url) + "`n" + ($errors -join "`n"))
 }
 
 # ---------------------------------------------------------------------------
@@ -1363,7 +1595,7 @@ function Invoke-SelfUpdateText {
         }
     }
 
-    throw ("无法访问 {0}。`n{1}" -f $Url, ($errors -join "`n"))
+    throw (((T '无法访问 {0}。') -f $Url) + "`n" + ($errors -join "`n"))
 }
 
 function Get-ScriptVersionFromText {
@@ -1393,7 +1625,7 @@ function Start-UpdaterRestart {
     try {
         $scriptPath = $PSCommandPath
         if ([string]::IsNullOrWhiteSpace($scriptPath) -or -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
-            throw '无法确定当前更新器脚本路径。'
+            throw (T '无法确定当前更新器脚本路径。')
         }
 
         $exe = $null
@@ -1463,17 +1695,17 @@ function Invoke-UpdaterSelfUpdate {
     $response = Invoke-SelfUpdateText -Url $Url -Routes $Routes -Timeout $selfTimeout
     $remoteText = $response.Text.TrimStart([char]0xFEFF)
     if ([string]::IsNullOrWhiteSpace($remoteText) -or $remoteText.Length -lt 5000) {
-        throw '远程更新器内容为空或长度异常。'
+        throw (T '远程更新器内容为空或长度异常。')
     }
     if ($remoteText -notmatch '#requires\s+-Version\s+5\.1') {
-        throw '远程更新器缺少 #requires -Version 5.1，已拒绝替换。'
+        throw (T '远程更新器缺少 #requires -Version 5.1，已拒绝替换。')
     }
 
     $remoteVersion = Get-ScriptVersionFromText -Text $remoteText
-    if ($null -eq $remoteVersion) { throw '无法从远程脚本读取更新器版本。' }
+    if ($null -eq $remoteVersion) { throw (T '无法从远程脚本读取更新器版本。') }
     $result.Version = $remoteVersion
     if ($remoteVersion -le $localVersion) {
-        $result.Message = ('更新器已是最新版本 {0}。' -f $localVersion)
+        $result.Message = ((T '更新器已是最新版本 {0}。') -f $localVersion)
         Write-Log $result.Message
         return $result
     }
@@ -1489,12 +1721,12 @@ function Invoke-UpdaterSelfUpdate {
         $parseErrors = $null
         [System.Management.Automation.Language.Parser]::ParseFile($tempPath, [ref]$tokens, [ref]$parseErrors) | Out-Null
         if ($parseErrors.Count -gt 0) {
-            throw ('远程更新器语法无效: ' + $parseErrors[0].Message)
+            throw ((T '远程更新器语法无效: ') + $parseErrors[0].Message)
         }
 
         $scriptPath = $PSCommandPath
         if ([string]::IsNullOrWhiteSpace($scriptPath) -or -not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
-            throw '无法确定当前更新器脚本路径。'
+            throw (T '无法确定当前更新器脚本路径。')
         }
 
         $backupPath = $scriptPath + '.bak'
@@ -1516,7 +1748,7 @@ function Invoke-UpdaterSelfUpdate {
         }
 
         $result.Updated = $true
-        $result.Message = ('更新器已从 {0} 更新到 {1}。' -f $localVersion, $remoteVersion)
+        $result.Message = ((T '更新器已从 {0} 更新到 {1}。') -f $localVersion, $remoteVersion)
         Write-Log $result.Message
         return $result
     } finally {
@@ -1596,8 +1828,9 @@ function Get-StableVersionFromTag {
 }
 
 function Get-ReleaseAssetFromPage {
-    param([string]$PageText, [string]$Tag, [string]$VersionHint)
+    param([string]$PageText)
 
+    if ([string]::IsNullOrWhiteSpace($PageText)) { return $null }
     $matches = [regex]::Matches($PageText, '(?is)<a[^>]+href="(?<href>[^"]+/releases/download/[^"]+)"[^>]*>(?<name>.*?)</a>')
     foreach ($match in $matches) {
         $name = [System.Net.WebUtility]::HtmlDecode([regex]::Replace($match.Groups['name'].Value, '<[^>]+>', '').Trim())
@@ -1640,29 +1873,27 @@ function Get-ReleaseAssetFromPage {
         }
     }
 
-    # Asset list unavailable: construct the conventional URL. The package name
-    # has been stable for a long time, and the download will still be validated
-    # as a ZIP before installation.
-    $fallbackName = 'MajdataPlay-StandaloneWindows64-nightly.zip'
-    return [pscustomobject]@{
-        AssetName  = $fallbackName
-        AssetUrl   = ('https://github.com/{0}/releases/download/{1}/{2}' -f $script:Repository, [System.Uri]::EscapeDataString($Tag), $fallbackName)
-        Sha256     = ''
-        Size       = [long]0
-        ApproxSize = [long]0
-    }
+    # No matching link: the release may genuinely have no Windows package (an
+    # asset-less release does get published now and then). Never fabricate a
+    # URL here; the caller decides which release to fall back to.
+    return $null
 }
 
 function Get-ReleaseFromAtom {
-    param([object[]]$Routes, [string]$RequestedChannel)
+    param(
+        [object[]]$Routes,
+        [string]$RequestedChannel,
+        [string]$Tag = '',
+        [string[]]$ExcludeTags = @()
+    )
 
     $response = Invoke-WebText -Url $script:AtomUrl -Routes $Routes -Accept 'application/atom+xml,application/xml;q=0.9,*/*;q=0.8' -Timeout $TimeoutSec
     $entries = @(Get-AtomEntries -XmlText $response.Text)
-    if ($entries.Count -eq 0) { throw 'GitHub Atom feed 中没有找到发布记录。' }
+    if ($entries.Count -eq 0) { throw (T 'GitHub Atom feed 中没有找到发布记录。') }
 
     if ($RequestedChannel -eq 'Nightly') {
         $entry = $entries | Where-Object { $_.Tag -eq 'nightly' } | Select-Object -First 1
-        if ($null -eq $entry) { throw '没有找到 nightly 发布。' }
+        if ($null -eq $entry) { throw (T '没有找到 nightly 发布。') }
         $version = 'nightly'
         if ($entry.Commit) { $version = 'nightly-' + $entry.Commit.Substring(0, [Math]::Min(7, $entry.Commit.Length)) }
         return [pscustomobject]@{
@@ -1680,21 +1911,34 @@ function Get-ReleaseFromAtom {
 
     $stable = New-Object System.Collections.Generic.List[object]
     foreach ($entry in $entries) {
+        if ($ExcludeTags.Count -gt 0 -and ($ExcludeTags -contains $entry.Tag)) { continue }
         $v = Get-StableVersionFromTag -Tag $entry.Tag
         if ($null -ne $v) {
             $entry | Add-Member -NotePropertyName ParsedVersion -NotePropertyValue $v -Force
             $stable.Add($entry)
         }
     }
-    if ($stable.Count -eq 0) { throw '没有找到稳定的正式版本。' }
-    $entry = $stable | Sort-Object -Property ParsedVersion -Descending | Select-Object -First 1
+    if ($stable.Count -eq 0) { throw (T '没有找到稳定的正式版本。') }
 
-    $version = $entry.Tag
+    if (-not [string]::IsNullOrWhiteSpace($Tag)) {
+        $entry = $stable | Where-Object { $_.Tag -eq $Tag } | Select-Object -First 1
+        if ($null -eq $entry) { throw ((T 'Atom feed 中没有稳定版 {0}。') -f $Tag) }
+    } else {
+        $entry = $stable | Sort-Object -Property ParsedVersion -Descending | Select-Object -First 1
+    }
+
+    return (ConvertTo-StableRelease -Entry $entry)
+}
+
+function ConvertTo-StableRelease {
+    param([object]$Entry)
+
+    $version = $Entry.Tag
     $commit = ''
-    if ($entry.Title -match '^v?(?<ver>\d+\.\d+\.\d+-\d{8}-(?<commit>[0-9a-fA-F]{7,40}))$') {
+    if ($Entry.Title -match '^v?(?<ver>\d+\.\d+\.\d+-\d{8}-(?<commit>[0-9a-fA-F]{7,40}))$') {
         $version = $Matches['ver']
         $commit = $Matches['commit'].ToLowerInvariant()
-    } elseif ($entry.Title -match '^v?(?<ver>\d+\.\d+\.\d+)$') {
+    } elseif ($Entry.Title -match '^v?(?<ver>\d+\.\d+\.\d+)$') {
         $version = $Matches['ver']
     }
     if (-not $commit -and $version -match '-(\d{8})-([0-9a-fA-F]{7,40})$') {
@@ -1703,28 +1947,32 @@ function Get-ReleaseFromAtom {
 
     return [pscustomobject]@{
         Channel     = 'Stable'
-        Tag         = $entry.Tag
-        Title       = $entry.Title
+        Tag         = $Entry.Tag
+        Title       = $Entry.Title
         Version     = $version
-        BaseVersion = (Get-StableVersionFromTag -Tag $entry.Tag)
+        BaseVersion = (Get-StableVersionFromTag -Tag $Entry.Tag)
         Commit      = $commit
-        BuildAt     = $entry.BuildAt
-        Updated     = $entry.Updated
+        BuildAt     = $Entry.BuildAt
+        Updated     = $Entry.Updated
         Source      = 'atom'
     }
 }
 
 function Get-ReleaseFromApi {
-    param([object[]]$Routes, [string]$RequestedChannel)
+    param(
+        [object[]]$Routes,
+        [string]$RequestedChannel,
+        [string[]]$ExcludeTags = @()
+    )
 
     $response = Invoke-WebText -Url $script:ApiUrl -Routes $Routes -Accept 'application/vnd.github+json,application/json;q=0.9,*/*;q=0.8' -Timeout $TimeoutSec
     $data = $response.Text | ConvertFrom-Json
     $items = @($data)
-    if ($items.Count -eq 0) { throw 'GitHub API 没有返回发布记录。' }
+    if ($items.Count -eq 0) { throw (T 'GitHub API 没有返回发布记录。') }
 
     if ($RequestedChannel -eq 'Nightly') {
         $rel = $items | Where-Object { $_.tag_name -eq 'nightly' } | Select-Object -First 1
-        if ($null -eq $rel) { throw '没有找到 nightly 发布。' }
+        if ($null -eq $rel) { throw (T '没有找到 nightly 发布。') }
         $commit = ''
         if ([string]$rel.body -match '(?im)Commit:\s*([0-9a-f]{7,40})') { $commit = $Matches[1].ToLowerInvariant() }
         $buildAt = ''
@@ -1747,13 +1995,14 @@ function Get-ReleaseFromApi {
     $candidates = New-Object System.Collections.Generic.List[object]
     foreach ($rel in $items) {
         if ([bool]$rel.draft -or [bool]$rel.prerelease) { continue }
+        if ($ExcludeTags.Count -gt 0 -and ($ExcludeTags -contains [string]$rel.tag_name)) { continue }
         $v = Get-StableVersionFromTag -Tag ([string]$rel.tag_name)
         if ($null -ne $v) {
             $rel | Add-Member -NotePropertyName ParsedVersion -NotePropertyValue $v -Force
             $candidates.Add($rel)
         }
     }
-    if ($candidates.Count -eq 0) { throw '没有找到稳定的正式版本。' }
+    if ($candidates.Count -eq 0) { throw (T '没有找到稳定的正式版本。') }
     $rel = $candidates | Sort-Object -Property ParsedVersion -Descending | Select-Object -First 1
 
     $version = [string]$rel.tag_name
@@ -1779,12 +2028,268 @@ function Get-ReleaseFromApi {
     }
 }
 
+function Add-ReleaseAsset {
+    param([object]$Release, [object]$Asset)
+
+    foreach ($pair in @(
+            @('AssetName', $Asset.AssetName),
+            @('AssetUrl', $Asset.AssetUrl),
+            @('Sha256', $Asset.Sha256),
+            @('Size', $Asset.Size),
+            @('ApproxSize', $Asset.ApproxSize))) {
+        $Release | Add-Member -NotePropertyName $pair[0] -NotePropertyValue $pair[1] -Force
+    }
+    return $Release
+}
+
+function Test-RemoteFileExists {
+    param(
+        [string]$Url,
+        [object[]]$Routes,
+        [int]$Timeout = 15
+    )
+
+    foreach ($route in $Routes) {
+        $handler = $null
+        $client = $null
+        $response = $null
+        $request = $null
+        $cts = $null
+        try {
+            $uri = Join-RouteUrl -Route $route -Url $Url
+            $cts = New-Object System.Threading.CancellationTokenSource([TimeSpan]::FromSeconds($Timeout))
+            $handler = New-RouteHandler $route
+            $client = New-Object System.Net.Http.HttpClient($handler)
+            $client.Timeout = [TimeSpan]::FromSeconds($Timeout + 5)
+            [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', $script:UserAgent)
+            $request = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Head, $uri)
+            $response = $client.SendAsync($request, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cts.Token).GetAwaiter().GetResult()
+            $status = [int]$response.StatusCode
+            if ($status -ge 200 -and $status -lt 300) { return $true }
+            Write-Log ("HEAD {0} [{1}] -> HTTP {2}" -f $uri, $route.Name, $status) DEBUG
+        } catch {
+            Write-Log ("HEAD {0} [{1}] 失败: {2}" -f $Url, $route.Name, $_.Exception.Message) DEBUG
+        } finally {
+            if ($null -ne $response) { try { $response.Dispose() } catch { } }
+            if ($null -ne $request) { try { $request.Dispose() } catch { } }
+            if ($null -ne $client) { try { $client.Dispose() } catch { } }
+            if ($null -ne $handler) { try { $handler.Dispose() } catch { } }
+            if ($null -ne $cts) { try { $cts.Dispose() } catch { } }
+        }
+    }
+
+    return $false
+}
+
+function Get-ReleaseAsset {
+    param(
+        [object[]]$Routes,
+        [string]$Tag,
+        [int]$Timeout = 20
+    )
+
+    $expandedUrl = ('https://github.com/{0}/releases/expanded_assets/{1}' -f $script:Repository, [System.Uri]::EscapeDataString($Tag))
+    try {
+        $page = Invoke-WebText -Url $expandedUrl -Routes $Routes -Accept 'text/html,*/*;q=0.8' -Timeout $Timeout
+        $asset = Get-ReleaseAssetFromPage -PageText $page.Text
+        if ($null -ne $asset) { return $asset }
+        Write-Log ('资源页面中没有 Windows 包: {0}' -f $Tag) WARN
+    } catch {
+        Write-Log ('获取资源列表失败: ' + $_.Exception.Message) WARN
+    }
+
+    try {
+        $apiTagUrl = ('https://api.github.com/repos/{0}/releases/tags/{1}' -f $script:Repository, [System.Uri]::EscapeDataString($Tag))
+        $detail = (Invoke-WebText -Url $apiTagUrl -Routes $Routes -Accept 'application/vnd.github+json' -Timeout $Timeout).Text | ConvertFrom-Json
+        $apiAsset = @($detail.assets) | Where-Object { [string]$_.name -match $script:WindowsAssetPattern } | Select-Object -First 1
+        if ($null -ne $apiAsset) {
+            $sha = ''
+            if ([string]$apiAsset.digest -match '^sha256:(?<sha>[0-9a-fA-F]{64})$') { $sha = $Matches['sha'].ToLowerInvariant() }
+            Write-Log '已通过 GitHub API 补充更新包校验信息。'
+            return [pscustomobject]@{
+                AssetName  = [string]$apiAsset.name
+                AssetUrl   = [string]$apiAsset.browser_download_url
+                Sha256     = $sha
+                Size       = [long]$apiAsset.size
+                ApproxSize = [long]$apiAsset.size
+            }
+        }
+    } catch {
+        Write-Log ('API 资源信息获取失败: ' + $_.Exception.Message) DEBUG
+    }
+
+    # Last resort: the package name has been conventional for a long time. Use
+    # it only after confirming the file really exists, so an asset-less release
+    # can never turn into a 404 download on every route.
+    $fallbackName = 'MajdataPlay-StandaloneWindows64-nightly.zip'
+    $fallbackUrl = ('https://github.com/{0}/releases/download/{1}/{2}' -f $script:Repository, [System.Uri]::EscapeDataString($Tag), $fallbackName)
+    if (Test-RemoteFileExists -Url $fallbackUrl -Routes $Routes) {
+        Write-Log ('资源列表不可用，但约定文件名确认存在: {0}' -f $fallbackName) WARN
+        return [pscustomobject]@{
+            AssetName  = $fallbackName
+            AssetUrl   = $fallbackUrl
+            Sha256     = ''
+            Size       = [long]0
+            ApproxSize = [long]0
+        }
+    }
+
+    return $null
+}
+
+function Get-ReleaseFromLatestApi {
+    param([object[]]$Routes, [int]$Timeout = 20)
+
+    $response = Invoke-WebText -Url $script:LatestApiUrl -Routes $Routes -Accept 'application/vnd.github+json,application/json;q=0.9,*/*;q=0.8' -Timeout $Timeout
+    $rel = $response.Text | ConvertFrom-Json
+    if ($null -eq $rel -or [string]::IsNullOrWhiteSpace([string]$rel.tag_name)) {
+        throw (T 'releases/latest 没有返回有效数据。')
+    }
+    if ([bool]$rel.draft -or [bool]$rel.prerelease) {
+        throw ((T 'releases/latest 指向了草稿或预览版 {0}。') -f $rel.tag_name)
+    }
+
+    $version = [string]$rel.tag_name
+    $commit = ''
+    if ([string]$rel.name -match '^v?(?<ver>\d+\.\d+\.\d+-\d{8}-(?<commit>[0-9a-fA-F]{7,40}))$') {
+        $version = $Matches['ver']
+        $commit = $Matches['commit'].ToLowerInvariant()
+    } elseif ($version -match '-(\d{8})-([0-9a-fA-F]{7,40})$') {
+        $commit = $Matches[2].ToLowerInvariant()
+    }
+
+    $asset = @($rel.assets) | Where-Object { [string]$_.name -match $script:WindowsAssetPattern } | Select-Object -First 1
+    if ($null -eq $asset) {
+        throw ((T '最新稳定版 {0} 没有 Windows 包。') -f $rel.tag_name)
+    }
+
+    $sha = ''
+    if ([string]$asset.digest -match '^sha256:(?<sha>[0-9a-fA-F]{64})$') { $sha = $Matches['sha'].ToLowerInvariant() }
+
+    $updated = $null
+    if (-not [string]::IsNullOrWhiteSpace([string]$rel.published_at)) {
+        try { $updated = [datetime]$rel.published_at } catch { }
+    }
+
+    return [pscustomobject]@{
+        Channel     = 'Stable'
+        Tag         = [string]$rel.tag_name
+        Title       = [string]$rel.name
+        Version     = $version
+        BaseVersion = (Get-StableVersionFromTag -Tag ([string]$rel.tag_name))
+        Commit      = $commit
+        BuildAt     = ''
+        Updated     = $updated
+        Source      = 'latest'
+        AssetName   = [string]$asset.name
+        AssetUrl    = [string]$asset.browser_download_url
+        Sha256      = $sha
+        Size        = [long]$asset.size
+        ApproxSize  = [long]$asset.size
+    }
+}
+
+function Get-ReleaseTagFromLatestPage {
+    param([object[]]$Routes, [int]$Timeout = 20)
+
+    $response = Invoke-WebText -Url $script:LatestPageUrl -Routes $Routes -Accept 'text/html,*/*;q=0.8' -Timeout $Timeout
+    $finalUrl = [string]$response.FinalUrl
+    if ($finalUrl -match '/releases/tag/(?<tag>[^/?#]+)') {
+        return [System.Uri]::UnescapeDataString($Matches['tag'])
+    }
+    if ([string]$response.Text -match '/releases/tag/(?<tag>[^/?#"]+)') {
+        return [System.Uri]::UnescapeDataString($Matches['tag'])
+    }
+    throw (T '无法从 releases/latest 页面解析出最新稳定版 tag。')
+}
+
+function Get-StableReleaseByLatest {
+    param([object[]]$Routes, $Errors)
+
+    try {
+        $release = Get-ReleaseFromLatestApi -Routes $Routes -Timeout $TimeoutSec
+        Write-Log ('已通过 releases/latest 获取稳定版: {0}。' -f $release.Tag)
+        return $release
+    } catch {
+        $Errors.Add('latest API: ' + $_.Exception.Message)
+        Write-Log ('releases/latest API 不可用: ' + $_.Exception.Message) WARN
+    }
+
+    # Fallback: the web "latest" page redirects to the release tag, and the tag
+    # is then resolved through the Atom feed (the mirror-friendly route).
+    try {
+        $tag = Get-ReleaseTagFromLatestPage -Routes $Routes -Timeout $TimeoutSec
+        $release = Get-ReleaseFromAtom -Routes $Routes -RequestedChannel 'Stable' -Tag $tag
+        $asset = Get-ReleaseAsset -Routes $Routes -Tag $release.Tag -Timeout $TimeoutSec
+        if ($null -eq $asset) {
+            throw ((T '最新稳定版 {0} 没有可用的 Windows 包。') -f $release.Tag)
+        }
+        Write-Log ('已通过 releases/latest 页面获取稳定版: {0}。' -f $release.Tag)
+        return (Add-ReleaseAsset -Release $release -Asset $asset)
+    } catch {
+        $Errors.Add((T 'latest 页面: ') + $_.Exception.Message)
+        Write-Log ('releases/latest 页面解析失败: ' + $_.Exception.Message) WARN
+    }
+
+    return $null
+}
+
+function Get-StableReleaseByVersionFallback {
+    param([object[]]$Routes, $Errors)
+
+    # Legacy behaviour: the highest vX.Y.Z tag. Releases that carry no Windows
+    # package are skipped, so a half-published release cannot wedge the updater.
+    $excluded = @()
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $release = $null
+        try {
+            $release = Get-ReleaseFromAtom -Routes $Routes -RequestedChannel 'Stable' -ExcludeTags $excluded
+        } catch {
+            $Errors.Add('Atom: ' + $_.Exception.Message)
+            Write-Log ('Atom 获取失败: ' + $_.Exception.Message) WARN
+        }
+        if ($null -eq $release) {
+            try {
+                $release = Get-ReleaseFromApi -Routes $Routes -RequestedChannel 'Stable' -ExcludeTags $excluded
+            } catch {
+                $Errors.Add('API: ' + $_.Exception.Message)
+                Write-Log ('API 获取失败: ' + $_.Exception.Message) WARN
+            }
+        }
+        if ($null -eq $release) { return $null }
+
+        $asset = Get-ReleaseAsset -Routes $Routes -Tag $release.Tag -Timeout $TimeoutSec
+        if ($null -ne $asset) {
+            Write-Log ('已回退到按版本号检索的稳定版: {0}。' -f $release.Tag) WARN
+            return (Add-ReleaseAsset -Release $release -Asset $asset)
+        }
+        Write-Log ('版本 {0} 没有可用的 Windows 包，尝试更早的版本。' -f $release.Tag) WARN
+        $Errors.Add(((T '版本 {0} 没有 Windows 包') -f $release.Tag))
+        $excluded += [string]$release.Tag
+    }
+
+    return $null
+}
+
 function Get-ReleaseInfo {
     param([object[]]$Routes, [string]$RequestedChannel)
 
-    $release = $null
     $errors = New-Object System.Collections.Generic.List[string]
 
+    if ($RequestedChannel -eq 'Stable') {
+        # Stable is whatever GitHub marks as "latest", not simply the highest
+        # tag: a tag can exist without a published, downloadable release.
+        $release = Get-StableReleaseByLatest -Routes $Routes -Errors $errors
+        if ($null -eq $release) {
+            $release = Get-StableReleaseByVersionFallback -Routes $Routes -Errors $errors
+        }
+        if ($null -eq $release) {
+            throw ((T '无法获取 MajdataPlay 稳定版信息。请检查代理或镜像设置。') + "`n" + ($errors -join "`n"))
+        }
+        return $release
+    }
+
+    $release = $null
     try {
         $release = Get-ReleaseFromAtom -Routes $Routes -RequestedChannel $RequestedChannel
         Write-Log '已从 GitHub Atom feed 获取版本信息。'
@@ -1792,7 +2297,6 @@ function Get-ReleaseInfo {
         $errors.Add(('Atom: ' + $_.Exception.Message))
         Write-Log ('Atom 获取失败: ' + $_.Exception.Message) WARN
     }
-
     if ($null -eq $release) {
         try {
             $release = Get-ReleaseFromApi -Routes $Routes -RequestedChannel $RequestedChannel
@@ -1803,76 +2307,14 @@ function Get-ReleaseInfo {
         }
     }
     if ($null -eq $release) {
-        throw ("无法获取 MajdataPlay 版本信息。请检查代理或镜像设置。`n" + ($errors -join "`n"))
+        throw ((T '无法获取 MajdataPlay 版本信息。请检查代理或镜像设置。') + "`n" + ($errors -join "`n"))
     }
 
-    $expandedUrl = ('https://github.com/{0}/releases/expanded_assets/{1}' -f $script:Repository, [System.Uri]::EscapeDataString($release.Tag))
-    try {
-        $page = Invoke-WebText -Url $expandedUrl -Routes $Routes -Accept 'text/html,*/*;q=0.8' -Timeout $TimeoutSec
-        $asset = Get-ReleaseAssetFromPage -PageText $page.Text -Tag $release.Tag -VersionHint $release.Version
-        $release | Add-Member -NotePropertyName AssetName -NotePropertyValue $asset.AssetName -Force
-        $release | Add-Member -NotePropertyName AssetUrl -NotePropertyValue $asset.AssetUrl -Force
-        $release | Add-Member -NotePropertyName Sha256 -NotePropertyValue $asset.Sha256 -Force
-        $release | Add-Member -NotePropertyName Size -NotePropertyValue $asset.Size -Force
-        $release | Add-Member -NotePropertyName ApproxSize -NotePropertyValue $asset.ApproxSize -Force
-    } catch {
-        Write-Log ('获取资源列表失败: ' + $_.Exception.Message) WARN
-        $asset = $null
-        try {
-            $apiTagUrl = ('https://api.github.com/repos/{0}/releases/tags/{1}' -f $script:Repository, [System.Uri]::EscapeDataString($release.Tag))
-            $apiDetail = (Invoke-WebText -Url $apiTagUrl -Routes $Routes -Accept 'application/vnd.github+json' -Timeout $TimeoutSec).Text | ConvertFrom-Json
-            $apiAsset = @($apiDetail.assets) | Where-Object { $_.name -match $script:WindowsAssetPattern } | Select-Object -First 1
-            if ($null -ne $apiAsset) {
-                $sha = ''
-                if ([string]$apiAsset.digest -match '^sha256:(?<sha>[0-9a-fA-F]{64})$') { $sha = $Matches['sha'].ToLowerInvariant() }
-                $asset = [pscustomobject]@{
-                    AssetName  = [string]$apiAsset.name
-                    AssetUrl   = [string]$apiAsset.browser_download_url
-                    Sha256     = $sha
-                    Size       = [long]$apiAsset.size
-                    ApproxSize = [long]$apiAsset.size
-                }
-                Write-Log '已通过 GitHub API 补充更新包校验信息。'
-            }
-        } catch {
-            Write-Log ('API 资源信息获取失败: ' + $_.Exception.Message) DEBUG
-        }
-        if ($null -eq $asset) {
-            $asset = Get-ReleaseAssetFromPage -PageText '' -Tag $release.Tag -VersionHint $release.Version
-        }
-        $release | Add-Member -NotePropertyName AssetName -NotePropertyValue $asset.AssetName -Force
-        $release | Add-Member -NotePropertyName AssetUrl -NotePropertyValue $asset.AssetUrl -Force
-        $release | Add-Member -NotePropertyName Sha256 -NotePropertyValue $asset.Sha256 -Force
-        $release | Add-Member -NotePropertyName Size -NotePropertyValue $asset.Size -Force
-        $release | Add-Member -NotePropertyName ApproxSize -NotePropertyValue $asset.ApproxSize -Force
+    $asset = Get-ReleaseAsset -Routes $Routes -Tag $release.Tag -Timeout $TimeoutSec
+    if ($null -eq $asset) {
+        throw ((T '版本 {0} 没有可用的 Windows 包。') -f $release.Tag)
     }
-
-    # API fallback did not necessarily have asset information. If SHA/size are
-    # missing, try the API asset metadata as a best-effort (it may be rate
-    # limited, so failure is harmless).
-    if ($release.Source -eq 'api') {
-        try {
-            $apiAssets = Invoke-WebText -Url ('https://api.github.com/repos/{0}/releases/tags/{1}' -f $script:Repository, [System.Uri]::EscapeDataString($release.Tag)) -Routes $Routes -Accept 'application/vnd.github+json' -Timeout $TimeoutSec
-            $detail = $apiAssets.Text | ConvertFrom-Json
-            $apiAsset = @($detail.assets) | Where-Object { $_.name -match $script:WindowsAssetPattern } | Select-Object -First 1
-            if ($null -ne $apiAsset) {
-                $release.AssetName = [string]$apiAsset.name
-                $release.AssetUrl = [string]$apiAsset.browser_download_url
-                if ([string]$apiAsset.digest -match '^sha256:(?<sha>[0-9a-fA-F]{64})$') { $release.Sha256 = $Matches['sha'].ToLowerInvariant() }
-                if ($apiAsset.size) {
-                    $release.Size = [long]$apiAsset.size
-                    $release.ApproxSize = [long]$apiAsset.size
-                }
-            }
-        } catch {
-            Write-Log ('补充资源元数据失败: ' + $_.Exception.Message) DEBUG
-        }
-    }
-
-    if (-not $release.PSObject.Properties['AssetName'] -or [string]::IsNullOrWhiteSpace([string]$release.AssetName)) {
-        throw '没有找到 Windows x64 更新包。'
-    }
-    return $release
+    return (Add-ReleaseAsset -Release $release -Asset $asset)
 }
 
 # ---------------------------------------------------------------------------
@@ -1892,34 +2334,34 @@ function Get-UpdateDecision {
     param([object]$Release, [object]$LocalVersion, [object]$State)
 
     if ($Force) {
-        return [pscustomobject]@{ Update = $true; Reason = '指定了 -Force，强制重新安装。' }
+        return [pscustomobject]@{ Update = $true; Reason = (T '指定了 -Force，强制重新安装。') }
     }
     if ($null -eq $LocalVersion) {
         if (Test-ReleaseMatchesState -Release $Release -State $State) {
-            return [pscustomobject]@{ Update = $false; Reason = '安装记录与远程版本一致。' }
+            return [pscustomobject]@{ Update = $false; Reason = (T '安装记录与远程版本一致。') }
         }
-        return [pscustomobject]@{ Update = $true; Reason = '未检测到本地版本，需要首次安装。' }
+        return [pscustomobject]@{ Update = $true; Reason = (T '未检测到本地版本，需要首次安装。') }
     }
     if ($Channel -eq 'Stable') {
         if ($null -eq $Release.BaseVersion) {
-            return [pscustomobject]@{ Update = $true; Reason = '无法比较稳定版版本号。' }
+            return [pscustomobject]@{ Update = $true; Reason = (T '无法比较稳定版版本号。') }
         }
         if ($Release.BaseVersion -gt $LocalVersion.Base) {
-            return [pscustomobject]@{ Update = $true; Reason = ('发现新版本 {0}（本地 {1}）。' -f $Release.BaseVersion, $LocalVersion.Base) }
+            return [pscustomobject]@{ Update = $true; Reason = ((T '发现新版本 {0}（本地 {1}）。') -f $Release.BaseVersion, $LocalVersion.Base) }
         }
         if ($Release.BaseVersion -lt $LocalVersion.Base) {
-            return [pscustomobject]@{ Update = $false; Reason = ('本地版本 {0} 高于稳定版 {1}，可能正在使用 nightly；如需切换通道请加 -Force。' -f $LocalVersion.Base, $Release.BaseVersion) }
+            return [pscustomobject]@{ Update = $false; Reason = ((T '本地版本 {0} 高于稳定版 {1}，可能正在使用 nightly；如需切换通道请加 -Force。') -f $LocalVersion.Base, $Release.BaseVersion) }
         }
         if ($Release.Commit -and $LocalVersion.Commit -and -not (Test-CommitEqual $Release.Commit $LocalVersion.Commit)) {
-            return [pscustomobject]@{ Update = $true; Reason = '同一版本号有新的重新构建。' }
+            return [pscustomobject]@{ Update = $true; Reason = (T '同一版本号有新的重新构建。') }
         }
-        return [pscustomobject]@{ Update = $false; Reason = ('已是最新稳定版 {0}。' -f $Release.BaseVersion) }
+        return [pscustomobject]@{ Update = $false; Reason = ((T '已是最新稳定版 {0}。') -f $Release.BaseVersion) }
     }
 
     if ($Release.Commit -and $LocalVersion.Commit -and (Test-CommitEqual $Release.Commit $LocalVersion.Commit)) {
-        return [pscustomobject]@{ Update = $false; Reason = ('nightly 已是最新构建（{0}）。' -f $Release.Commit.Substring(0, 7)) }
+        return [pscustomobject]@{ Update = $false; Reason = ((T 'nightly 已是最新构建（{0}）。') -f $Release.Commit.Substring(0, 7)) }
     }
-    return [pscustomobject]@{ Update = $true; Reason = ('发现新的 nightly 构建 {0}。' -f $Release.Version) }
+    return [pscustomobject]@{ Update = $true; Reason = ((T '发现新的 nightly 构建 {0}。') -f $Release.Version) }
 }
 
 # ---------------------------------------------------------------------------
@@ -1929,7 +2371,7 @@ function Test-FileHash {
     param([string]$Path, [string]$ExpectedSha256)
 
     if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) { return $true }
-    Set-UiStatus -Phase '校验下载' -Message '正在校验更新包完整性...' -Progress 72
+    Set-UiStatus -Phase (T '校验下载') -Message (T '正在校验更新包完整性...') -Progress 72
     $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
     return ($hash -eq $ExpectedSha256)
 }
@@ -2001,7 +2443,7 @@ function Invoke-DownloadRoute {
         if ([int]$response.StatusCode -eq 416) {
             if ($ExpectedTotal -gt 0 -and $existing -eq $ExpectedTotal) { return $PartPath }
             Remove-Item -LiteralPath $PartPath -Force -ErrorAction SilentlyContinue
-            throw '服务器拒绝了断点续传请求。'
+            throw (T '服务器拒绝了断点续传请求。')
         }
         if (-not $response.IsSuccessStatusCode) {
             throw ('HTTP {0} {1}' -f [int]$response.StatusCode, $response.ReasonPhrase)
@@ -2049,9 +2491,9 @@ function Invoke-DownloadRoute {
                 $script:UiState.DownloadBytes = $current
                 $script:UiState.DownloadTotal = $total
                 $script:UiState.Speed = $speed
-                $script:UiState.Detail = ('线路: {0}' -f $Route.Name)
+                $script:UiState.Detail = ((T '线路: ') + $Route.Name)
                 if (-not $script:UseGui) {
-                    $line = "`r  下载 {0,5:N1}%    {1} / {2}    {3}/s" -f $percent, (Format-Size $current), $totalLabel, (Format-Size ([long]$speed))
+                    $line = "`r  {0} {1,5:N1}%    {2} / {3}    {4}/s" -f (T '下载'), $percent, (Format-Size $current), $totalLabel, (Format-Size ([long]$speed))
                     try {
                         $width = [Math]::Max(20, [Console]::WindowWidth - 1)
                         if ($line.Length -gt $width) { $line = $line.Substring(0, $width) }
@@ -2065,7 +2507,7 @@ function Invoke-DownloadRoute {
         $fileStream.Flush($true)
         if (-not $script:UseGui) { Write-Host '' }
         if ($ExpectedTotal -gt 0 -and $current -ne $ExpectedTotal) {
-            throw ('下载大小不符：期望 {0} 字节，实际 {1} 字节。' -f $ExpectedTotal, $current)
+            throw ((T '下载大小不符：期望 {0} 字节，实际 {1} 字节。') -f $ExpectedTotal, $current)
         }
         return $PartPath
     } finally {
@@ -2101,7 +2543,7 @@ function Invoke-UpdateDownload {
         }
         if ($useCached) {
             Write-Log ('复用已下载的更新包: {0}' -f $Destination)
-            Set-UiStatus -Phase '下载更新' -Message '发现已下载的更新包，跳过下载。' -Progress 70
+            Set-UiStatus -Phase (T '下载更新') -Message (T '发现已下载的更新包，跳过下载。') -Progress 70
             return $Destination
         }
         Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
@@ -2117,35 +2559,35 @@ function Invoke-UpdateDownload {
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             Test-Cancellation
             try {
-                Set-UiStatus -Phase '下载更新' -Message ('正在从 {0} 下载...' -f $route.Name) -Progress 8
+                Set-UiStatus -Phase (T '下载更新') -Message ((T '正在从 {0} 下载...') -f $route.Name) -Progress 8
                 Invoke-DownloadRoute -Route $route -Url $Release.AssetUrl -PartPath $part -ExpectedTotal $Release.Size -ProgressStart 8 -ProgressEnd 70 | Out-Null
                 if ($Release.Size -gt 0 -and (Get-Item -LiteralPath $part).Length -ne $Release.Size) {
-                    throw '下载文件大小不正确。'
+                    throw (T '下载文件大小不正确。')
                 }
                 if ($Release.Sha256) {
                     if (-not (Test-FileHash -Path $part -ExpectedSha256 $Release.Sha256)) {
                         Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
-                        throw 'SHA256 校验失败，文件已损坏。'
+                        throw (T 'SHA256 校验失败，文件已损坏。')
                     }
                 } elseif (-not (Test-ZipArchive -Path $part)) {
                     Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
-                    throw '下载的文件不是有效的 ZIP 包。'
+                    throw (T '下载的文件不是有效的 ZIP 包。')
                 }
                 Move-Item -LiteralPath $part -Destination $Destination -Force
                 $script:UiState.Progress = 70
-                $script:UiState.Detail = '更新包下载完成。'
+                $script:UiState.Detail = (T '更新包下载完成。')
                 return $Destination
             } catch {
                 if ($_.Exception -is [System.OperationCanceledException]) { throw }
                 $message = $_.Exception.Message
-                $errors.Add(('{0}（第 {1} 次）: {2}' -f $route.Name, $attempt, $message))
+                $errors.Add(((T '{0}（第 {1} 次）: {2}') -f $route.Name, $attempt, $message))
                 Write-Log ("下载失败 [{0}] 第 {1} 次: {2}" -f $route.Name, $attempt, $message) WARN
                 if ($attempt -lt 2) { Start-Sleep -Seconds 1 }
             }
         }
     }
 
-    throw ("更新包下载失败。`n" + ($errors -join "`n"))
+    throw ((T '更新包下载失败。') + "`n" + ($errors -join "`n"))
 }
 
 # ---------------------------------------------------------------------------
@@ -2174,18 +2616,18 @@ function Expand-UpdatePackage {
             if ($relative.EndsWith('/')) {
                 $dir = [System.IO.Path]::GetFullPath((Join-Path $Destination $relative.Replace('/', '\')))
                 if (-not $dir.StartsWith($destinationFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    throw ('ZIP 包含非法路径: {0}' -f $entry.FullName)
+                    throw ((T 'ZIP 包含非法路径: {0}') -f $entry.FullName)
                 }
                 if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
                 continue
             }
             if ($relative -match '(^|/)\.\.(/|$)' -or $relative -match '^[A-Za-z]:') {
-                throw ('ZIP 包含非法路径: {0}' -f $entry.FullName)
+                throw ((T 'ZIP 包含非法路径: {0}') -f $entry.FullName)
             }
 
             $target = [System.IO.Path]::GetFullPath((Join-Path $Destination $relative.Replace('/', '\')))
             if (-not $target.StartsWith($destinationFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw ('ZIP 包含非法路径: {0}' -f $entry.FullName)
+                throw ((T 'ZIP 包含非法路径: {0}') -f $entry.FullName)
             }
             $parent = Split-Path -Parent $target
             if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
@@ -2211,9 +2653,9 @@ function Expand-UpdatePackage {
             if (($index % 20) -eq 0 -or $index -eq $entries.Count) {
                 $pct = $index * 100.0 / [Math]::Max(1, $entries.Count)
                 $overall = 72 + ($pct * 0.18)
-                Set-UiStatus -Phase '解压更新' -Message '正在解压更新包...' -Progress $overall
-                Set-UiDetail ('{0} / {1} 个文件' -f $index, $entries.Count)
-                Write-CliProgress -Label '解压' -Percent $pct -Detail ('{0} / {1} 个文件' -f $index, $entries.Count)
+                Set-UiStatus -Phase (T '解压更新') -Message (T '正在解压更新包...') -Progress $overall
+                Set-UiDetail ((T '{0} / {1} 个文件') -f $index, $entries.Count)
+                Write-CliProgress -Label (T '解压') -Percent $pct -Detail ((T '{0} / {1} 个文件') -f $index, $entries.Count)
             }
         }
         if (-not $script:UseGui) { Write-Host '' }
@@ -2227,11 +2669,11 @@ function Find-PackageRoot {
 
     $exe = @(Get-ChildItem -LiteralPath $StagePath -Filter 'MajdataPlay.exe' -Recurse -File -ErrorAction Stop)
     if ($exe.Count -ne 1) {
-        throw ('更新包中 MajdataPlay.exe 数量异常（{0} 个）。' -f $exe.Count)
+        throw ((T '更新包中 MajdataPlay.exe 数量异常（{0} 个）。') -f $exe.Count)
     }
     $root = Split-Path -Parent $exe[0].FullName
     if (-not (Test-Path -LiteralPath (Join-Path $root 'MajdataPlay_Data') -PathType Container)) {
-        throw '更新包结构异常：缺少 MajdataPlay_Data 文件夹。'
+        throw (T '更新包结构异常：缺少 MajdataPlay_Data 文件夹。')
     }
     return $root
 }
@@ -2240,7 +2682,7 @@ function Install-UpdatePackage {
     param([string]$PackageRoot)
 
     $files = @(Get-ChildItem -LiteralPath $PackageRoot -Recurse -File -ErrorAction Stop)
-    if ($files.Count -eq 0) { throw '更新包中没有文件。' }
+    if ($files.Count -eq 0) { throw (T '更新包中没有文件。') }
 
     $copied = 0
     $skippedStreaming = 0
@@ -2269,7 +2711,7 @@ function Install-UpdatePackage {
         $parent = Split-Path -Parent $target
         if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
         if (Test-Path -LiteralPath $target -PathType Container) {
-            throw ('无法覆盖文件，目标位置是一个文件夹: {0}' -f $target)
+            throw ((T '无法覆盖文件，目标位置是一个文件夹: {0}') -f $target)
         }
         if (Test-Path -LiteralPath $target -PathType Leaf) {
             try {
@@ -2286,9 +2728,9 @@ function Install-UpdatePackage {
         if (($index % 25) -eq 0 -or $index -eq $files.Count) {
             $pct = $index * 100.0 / [Math]::Max(1, $files.Count)
             $overall = 90 + ($pct * 0.09)
-            Set-UiStatus -Phase '安装更新' -Message '正在安装文件...' -Progress $overall
-            Set-UiDetail ('已复制 {0}，StreamingAssets 跳过 {1}' -f $copied, $skippedStreaming)
-            Write-CliProgress -Label '安装' -Percent $pct -Detail ('已复制 {0}，跳过 {1}' -f $copied, $skippedStreaming)
+            Set-UiStatus -Phase (T '安装更新') -Message (T '正在安装文件...') -Progress $overall
+            Set-UiDetail ((T '已复制 {0}，StreamingAssets 跳过 {1}') -f $copied, $skippedStreaming)
+            Write-CliProgress -Label (T '安装') -Percent $pct -Detail ((T '已复制 {0}，跳过 {1}') -f $copied, $skippedStreaming)
         }
     }
     if (-not $script:UseGui) { Write-Host '' }
@@ -2358,6 +2800,7 @@ function Start-UpdaterGui {
         $ps.Runspace = $runspace
         [void]$ps.AddScript($script:GuiSource)
         [void]$ps.AddArgument($script:UiState)
+        [void]$ps.AddArgument($script:GuiText)
         [void]$ps.AddArgument([int]$bounds.Left)
         [void]$ps.AddArgument([int]$bounds.Top)
         [void]$ps.AddArgument([int]$bounds.Width)
@@ -2515,7 +2958,7 @@ function Read-BootMenuConsole {
         Clear-Host
         Write-Host ''
         Write-Host '  BOOT MENU' -ForegroundColor Cyan
-        Write-Host '  选择启动项，或切换更新通道' -ForegroundColor DarkGray
+        Write-Host (T '  选择启动项，或切换更新通道') -ForegroundColor DarkGray
         Write-Host ''
         $previousKind = $null
         for ($i = 0; $i -lt $Items.Count; $i++) {
@@ -2537,14 +2980,14 @@ function Read-BootMenuConsole {
         }
         Write-Host ''
         if ($TimeoutSec -le 0) {
-            Write-Host '  请选择启动项' -ForegroundColor Yellow
+            Write-Host (T '  请选择启动项') -ForegroundColor Yellow
         } elseif ($countdown) {
             $remaining = [Math]::Max(0, $TimeoutSec - $watch.Elapsed.TotalSeconds)
-            Write-Host ('  {0:N0} 秒后自动继续' -f [Math]::Ceiling($remaining)) -ForegroundColor Yellow
+            Write-Host ((T '  {0:N0} 秒后自动继续') -f [Math]::Ceiling($remaining)) -ForegroundColor Yellow
         } else {
-            Write-Host '  Enter / C 确认' -ForegroundColor Yellow
+            Write-Host (T '  Enter / C 确认') -ForegroundColor Yellow
         }
-        Write-Host '  ↑/↓ 选择   Enter/C 确认   Esc 跳过' -ForegroundColor DarkGray
+        Write-Host (T '  ↑/↓ 选择   Enter/C 确认   Esc 跳过') -ForegroundColor DarkGray
     }
 
     while ($true) {
@@ -2665,6 +3108,7 @@ function Show-BootMenu {
         [void]$ps.AddArgument($Items)
         [void]$ps.AddArgument($CurrentEngine)
         [void]$ps.AddArgument($CurrentChannel)
+        [void]$ps.AddArgument($script:GuiText)
         [void]$ps.AddArgument([int]$TimeoutSec)
         [void]$ps.AddArgument([int]$bounds.Left)
         [void]$ps.AddArgument([int]$bounds.Top)
@@ -2676,7 +3120,7 @@ function Show-BootMenu {
             $state.Ready -or $state.Closed -or -not [string]::IsNullOrWhiteSpace([string]$state.Error)
         } -TimeoutMs 8000
         if (-not $ready -or (-not $state.Ready -and -not $state.Closed)) {
-            throw ('启动菜单窗口启动失败: ' + [string]$state.Error)
+            throw ((T '启动菜单窗口启动失败: ') + [string]$state.Error)
         }
 
         while (-not $state.Closed -and [string]::IsNullOrWhiteSpace([string]$state.Error)) {
@@ -2725,10 +3169,10 @@ function Test-GameRunning {
 function Stop-GameIfRequested {
     if (-not (Test-GameRunning)) { return }
     if (-not $StopRunningGame) {
-        throw 'MajdataPlay 正在运行。请先关闭游戏，或使用 -StopRunningGame 让更新器关闭它。'
+        throw (T 'MajdataPlay 正在运行。请先关闭游戏，或使用 -StopRunningGame 让更新器关闭它。')
     }
 
-    Set-UiStatus -Phase '安装更新' -Message '正在关闭正在运行的 MajdataPlay...' -Progress 90
+    Set-UiStatus -Phase (T '安装更新') -Message (T '正在关闭正在运行的 MajdataPlay...') -Progress 90
     $processes = @(Get-Process -Name 'MajdataPlay' -ErrorAction SilentlyContinue)
     foreach ($process in $processes) {
         try { [void]$process.CloseMainWindow() } catch { }
@@ -2739,7 +3183,7 @@ function Stop-GameIfRequested {
             try { Stop-Process -Id $process.Id -Force } catch { }
         }
     }
-    if (Test-GameRunning) { throw '无法关闭正在运行的 MajdataPlay。' }
+    if (Test-GameRunning) { throw (T '无法关闭正在运行的 MajdataPlay。') }
 }
 
 function Wait-GameWindow {
@@ -2759,16 +3203,16 @@ function Wait-GameWindow {
             } catch { }
         }
         if (-not $sawProcess -and $watch.Elapsed.TotalSeconds -ge 5) {
-            throw 'MajdataPlay 进程未能启动。'
+            throw (T 'MajdataPlay 进程未能启动。')
         }
         Start-Sleep -Milliseconds 250
     }
 
     $processes = @(Get-Process -Name 'MajdataPlay' -ErrorAction SilentlyContinue)
     if ($processes.Count -eq 0) {
-        throw 'MajdataPlay 启动后未保持运行。'
+        throw (T 'MajdataPlay 启动后未保持运行。')
     }
-    throw ('MajdataPlay 进程已启动，但在 {0} 秒内没有检测到游戏窗口。' -f $TimeoutSec)
+    throw ((T 'MajdataPlay 进程已启动，但在 {0} 秒内没有检测到游戏窗口。') -f $TimeoutSec)
 }
 
 function Set-GameWindowForeground {
@@ -2849,7 +3293,7 @@ function Start-Game {
     }
     $exe = Join-Path $script:InstallPath 'MajdataPlay.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-        throw "找不到 MajdataPlay.exe: $exe"
+        throw (T '找不到 MajdataPlay.exe: {0}' $exe)
     }
 
     if (Test-GameRunning) {
@@ -2865,7 +3309,7 @@ function Start-Game {
             $startArgs.ArgumentList = $script:GameLaunchArgs
         }
         $started = Start-Process @startArgs
-        if ($null -eq $started) { throw '无法创建 MajdataPlay 进程。' }
+        if ($null -eq $started) { throw (T '无法创建 MajdataPlay 进程。') }
     }
 
     $gameProcess = Wait-GameWindow -TimeoutSec 60
@@ -2886,17 +3330,18 @@ function Assert-DiskSpace {
     # size. Everything now lives below the install directory.
     $needWork = [long]($AssetSize * 4.0)
     $needInstall = [long]($AssetSize * 4.0)
-    foreach ($pair in @(@($WorkPath, $needWork, '下载/解压'), @($script:InstallPath, $needInstall, '安装'))) {
+    foreach ($pair in @(@($WorkPath, $needWork, (T '下载/解压')), @($script:InstallPath, $needInstall, (T '安装')))) {
+        $deficit = $null
         try {
             $root = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath([string]$pair[0]))
             $drive = New-Object System.IO.DriveInfo($root)
             if ($drive.AvailableFreeSpace -lt [long]$pair[1]) {
-                throw ('{0}磁盘剩余空间不足：需要约 {1}，可用 {2}。' -f $pair[2], (Format-Size ([long]$pair[1])), (Format-Size $drive.AvailableFreeSpace))
+                $deficit = T '{0}磁盘剩余空间不足：需要约 {1}，可用 {2}。' ([string]$pair[2]), (Format-Size ([long]$pair[1])), (Format-Size $drive.AvailableFreeSpace)
             }
         } catch {
-            if ($_.Exception.Message -match '磁盘剩余空间不足') { throw }
             Write-Log ("无法检查 {0} 磁盘空间: {1}" -f $pair[0], $_.Exception.Message) WARN
         }
+        if ($null -ne $deficit) { throw $deficit }
     }
 }
 
@@ -2909,8 +3354,32 @@ $staging = $null
 $download = $null
 
 try {
+    # Pick the interface language first: everything below (including errors)
+    # is localized, and the mirror policy depends on it.
+    $script:Lang = Resolve-UiLanguage -Requested $Language
+    $script:UiState.Phase = T '准备'
+    $script:UiState.Message = T '正在初始化更新器...'
+
+    $mirrorWasExplicit = $PSBoundParameters.ContainsKey('Mirror')
+    $script:UseMirrors = ($script:Lang -eq 'zh-Hans') -or $mirrorWasExplicit
+
+    # Strings for the GUI/boot-menu runspaces (they cannot call T themselves).
+    $script:GuiText = @{
+        Updater       = T '更新器'
+        PleaseWait    = T '请稍候...'
+        EscExit       = T '按 Esc 退出'
+        EscCancel     = T '按 Esc 取消更新'
+        Cancelling    = T '正在取消，请稍候...'
+        CancelWait    = T '等待当前操作结束'
+        Failed        = T '失败'
+        BootChoose    = T '请选择启动项'
+        BootConfirm   = T 'Enter / C 确认'
+        BootCountdown = T '{0:N0} 秒后自动继续'
+        BootFooter    = T '↑/↓ 选择   Enter/C 确认   Esc 跳过'
+    }
+
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
-        throw '此更新器仅支持 Windows。'
+        throw (T '此更新器仅支持 Windows。')
     }
 
     try {
@@ -2929,7 +3398,7 @@ try {
     } catch { }
 
     if (-not [string]::IsNullOrWhiteSpace($Proxy) -and $NoProxy) {
-        throw '不能同时指定 -Proxy 和 -NoProxy。'
+        throw (T '不能同时指定 -Proxy 和 -NoProxy。')
     }
 
     $script:InstallPath = Resolve-InstallPath -ExplicitPath $InstallPath
@@ -2940,7 +3409,7 @@ try {
             [System.IO.File]::WriteAllText($probePath, 'ok', $script:Utf8NoBom)
             Remove-Item -LiteralPath $probePath -Force
         } catch {
-            throw ('安装目录不可写: {0}。请将脚本放到有写权限的目录，或以管理员身份运行。' -f $script:InstallPath)
+            throw ((T '安装目录不可写: {0}。请将脚本放到有写权限的目录，或以管理员身份运行。') -f $script:InstallPath)
         }
     }
 
@@ -2949,7 +3418,7 @@ try {
     }
     Initialize-Logger -Path $LogPath
     Write-Log ('MajdataPlay Updater {0} 启动。PowerShell {1} / {2}' -f $script:UpdaterVersion, $PSVersionTable.PSVersion, [Environment]::OSVersion.VersionString)
-    Write-Log ('安装目录: {0}; 覆盖 StreamingAssets: {1}' -f $script:InstallPath, [bool]$OverwriteStreamingAssets)
+    Write-Log ('界面语言: {0}; 镜像线路: {1}; 安装目录: {2}; 覆盖 StreamingAssets: {3}' -f $script:Lang, [bool]$script:UseMirrors, $script:InstallPath, [bool]$OverwriteStreamingAssets)
 
     # All updater work files live inside the game directory (the default game
     # directory itself is <script directory>\MajdataPlay); no external cache or
@@ -2964,7 +3433,7 @@ try {
     }
     Write-Log ('下载/解压目录: {0}' -f $downloadDir)
 
-    Set-UiStatus -Phase '检查代理' -Message '正在检查系统代理...' -Progress 2
+    Set-UiStatus -Phase (T '检查代理') -Message (T '正在检查系统代理...') -Progress 2
     Write-Log '开始检测系统代理。' DEBUG
     $proxies = @(Get-SystemProxyCandidates)
     Write-Log ('代理检测完成，共 {0} 个。' -f $proxies.Count) DEBUG
@@ -2975,10 +3444,10 @@ try {
     }
     $routes = @(Get-Routes -Proxies $proxies)
     Write-Log ('候选线路: ' + (($routes | ForEach-Object { $_.Name }) -join ' -> '))
-    Set-UiDetail ('线路: ' + (($routes | ForEach-Object { $_.Name }) -join ' / '))
+    Set-UiDetail ((T '线路: ') + (($routes | ForEach-Object { $_.Name }) -join ' / '))
 
     if (-not $SkipSelfUpdate) {
-        Set-UiStatus -Phase '检查更新器' -Message '正在检查更新器自身...' -Progress 3
+        Set-UiStatus -Phase (T '检查更新器') -Message (T '正在检查更新器自身...') -Progress 3
         try {
             # Self-update is a small, best-effort request. Use one route only so
             # a slow mirror/404 cannot stall the actual game update.
@@ -2993,7 +3462,7 @@ try {
             }
             $selfResult = Invoke-UpdaterSelfUpdate -Routes @($selfRoute) -BoundParameters $PSBoundParameters -Url $SelfUpdateUrl
             if ($selfResult.Updated) {
-                Set-FinalState -Success $true -Phase '更新器已更新' -Message $selfResult.Message -Detail ('新版本 {0}' -f $selfResult.Version) -Hint '正在重启...'
+                Set-FinalState -Success $true -Phase (T '更新器已更新') -Message $selfResult.Message -Detail ((T '新版本 {0}') -f $selfResult.Version) -Hint (T '正在重启...')
                 if ($script:UseGui) { Complete-Gui -DelayMs 1200 }
                 if (Start-UpdaterRestart -BoundParameters $PSBoundParameters) {
                     exit 0
@@ -3100,11 +3569,11 @@ try {
         $script:UseGui = $false
         Write-Host ''
         Write-Host '  MajdataPlay Updater' -ForegroundColor Magenta
-        Write-Host ('  通道: {0}    安装目录: {1}' -f $Channel, $script:InstallPath) -ForegroundColor DarkGray
+        Write-Host ((T '  通道: {0}    安装目录: {1}') -f $Channel, $script:InstallPath) -ForegroundColor DarkGray
         Write-Host ''
     }
 
-    Set-UiStatus -Phase '检查更新' -Message ('正在获取最新 {0} 版本...' -f $Channel.ToLowerInvariant()) -Progress 4
+    Set-UiStatus -Phase (T '检查更新') -Message ((T '正在获取最新 {0} 版本...') -f $Channel.ToLowerInvariant()) -Progress 4
     $release = Get-ReleaseInfo -Routes $routes -RequestedChannel $Channel
     $script:UiState.Version = $release.Version
     $releaseDisplaySize = if ($release.Size -gt 0) { $release.Size } elseif ($release.ApproxSize -gt 0) { $release.ApproxSize } else { [long]0 }
@@ -3114,10 +3583,10 @@ try {
     $state = Read-InstallState
     if ($null -ne $localVersion) {
         Write-Log ('本地版本: {0} (来源 {1})' -f $localVersion.Raw, $localVersion.Source)
-        Set-UiDetail ('本地 {0}  →  远程 {1}' -f $localVersion.Raw, $release.Version)
+        Set-UiDetail ((T '本地 {0}  →  远程 {1}') -f $localVersion.Raw, $release.Version)
     } else {
         Write-Log '未检测到本地版本。'
-        Set-UiDetail ('本地未安装  →  远程 {0}' -f $release.Version)
+        Set-UiDetail ((T '本地未安装  →  远程 {0}') -f $release.Version)
     }
 
     $decision = Get-UpdateDecision -Release $release -LocalVersion $localVersion -State $state
@@ -3126,9 +3595,9 @@ try {
 
     if ($CheckOnly) {
         if ($decision.Update) {
-            Set-FinalState -Success $true -Phase '发现新版本' -Message $decision.Reason -Detail ('远程 {0}，资源 {1}' -f $release.Version, $release.AssetName) -Hint '按 Esc 退出'
+            Set-FinalState -Success $true -Phase (T '发现新版本') -Message $decision.Reason -Detail ((T '远程 {0}，资源 {1}') -f $release.Version, $release.AssetName) -Hint (T '按 Esc 退出')
         } else {
-            Set-FinalState -Success $true -Phase '已是最新版本' -Message $decision.Reason -Detail ('远程 {0}' -f $release.Version) -Hint '按 Esc 退出'
+            Set-FinalState -Success $true -Phase (T '已是最新版本') -Message $decision.Reason -Detail ((T '远程 {0}') -f $release.Version) -Hint (T '按 Esc 退出')
         }
         if ($script:UseGui) {
             Wait-WithTimeout -Condition { $script:UiState.CloseRequested -or $script:UiState.GuiClosed } -TimeoutMs 5000 | Out-Null
@@ -3136,14 +3605,14 @@ try {
         }
         $exitCode = 0
     } elseif (-not $decision.Update) {
-        $finalHint = if ($NoLaunch) { '按 Esc 退出' } else { '即将启动游戏' }
-        Set-FinalState -Success $true -Phase '已是最新版本' -Message $decision.Reason -Detail ('当前 {0}' -f $release.Version) -Hint $finalHint
+        $finalHint = if ($NoLaunch) { (T '按 Esc 退出') } else { (T '即将启动游戏') }
+        Set-FinalState -Success $true -Phase (T '已是最新版本') -Message $decision.Reason -Detail ((T '当前 {0}') -f $release.Version) -Hint $finalHint
         if ($script:UseGui) { Complete-Gui -DelayMs 1800 }
         if (-not $NoLaunch) { Start-Game }
         $exitCode = 0
     } else {
         if ((Test-GameRunning) -and (-not $StopRunningGame)) {
-            throw 'MajdataPlay 正在运行。请先关闭游戏，或使用 -StopRunningGame 让更新器关闭它。'
+            throw (T 'MajdataPlay 正在运行。请先关闭游戏，或使用 -StopRunningGame 让更新器关闭它。')
         }
 
         $assetName = [System.IO.Path]::GetFileName($release.AssetName)
@@ -3155,12 +3624,12 @@ try {
         $spaceSize = if ($release.Size -gt 0) { $release.Size } else { $release.ApproxSize }
         Assert-DiskSpace -WorkPath $script:WorkRoot -AssetSize $spaceSize
 
-        Set-UiStatus -Phase '下载更新' -Message ('正在下载 {0}...' -f $assetName) -Progress 8 -Detail ('远程版本 {0}' -f $release.Version)
+        Set-UiStatus -Phase (T '下载更新') -Message ((T '正在下载 {0}...') -f $assetName) -Progress 8 -Detail ((T '远程版本 {0}') -f $release.Version)
         $download = Invoke-UpdateDownload -Release $release -Routes $routes -Destination $script:DownloadPath
         Write-Log ('下载完成: {0} ({1})' -f $download, (Format-Size (Get-Item -LiteralPath $download).Length))
 
         $staging = Join-Path $stagingRoot ([guid]::NewGuid().ToString('N'))
-        Set-UiStatus -Phase '解压更新' -Message '正在解压更新包...' -Progress 72
+        Set-UiStatus -Phase (T '解压更新') -Message (T '正在解压更新包...') -Progress 72
         Expand-UpdatePackage -ZipPath $download -Destination $staging
 
         # The ZIP is no longer needed once extraction has completed; remove it
@@ -3178,7 +3647,7 @@ try {
         Write-Log ('更新包根目录: {0}' -f $packageRoot)
 
         if (Test-GameRunning) { Stop-GameIfRequested }
-        Set-UiStatus -Phase '安装更新' -Message '正在安装文件...' -Progress 90
+        Set-UiStatus -Phase (T '安装更新') -Message (T '正在安装文件...') -Progress 90
         $stats = Install-UpdatePackage -PackageRoot $packageRoot
         Write-Log ('安装完成: 复制 {0}，StreamingAssets 跳过 {1}，调试文件跳过 {2}，共 {3}' -f $stats.Copied, $stats.SkippedStreaming, $stats.SkippedDebug, $stats.Total)
         if ($stats.SkippedStreaming -gt 0) {
@@ -3191,10 +3660,10 @@ try {
             Write-Log ('写入更新状态失败（不影响游戏运行）: ' + $_.Exception.Message) WARN
         }
 
-        $detail = '已更新到 {0}' -f $release.Version
-        if ($stats.SkippedStreaming -gt 0) { $detail += ('，保留 {0} 个 StreamingAssets 文件' -f $stats.SkippedStreaming) }
-        $finalHint = if ($NoLaunch) { '按 Esc 退出' } else { '即将启动游戏' }
-        Set-FinalState -Success $true -Phase '更新完成' -Message ('MajdataPlay 已更新到 {0}。' -f $release.Version) -Detail $detail -Hint $finalHint
+        $detail = (T '已更新到 {0}') -f $release.Version
+        if ($stats.SkippedStreaming -gt 0) { $detail += ((T '，保留 {0} 个 StreamingAssets 文件') -f $stats.SkippedStreaming) }
+        $finalHint = if ($NoLaunch) { (T '按 Esc 退出') } else { (T '即将启动游戏') }
+        Set-FinalState -Success $true -Phase (T '更新完成') -Message ((T 'MajdataPlay 已更新到 {0}。') -f $release.Version) -Detail $detail -Hint $finalHint
         Write-Log '更新完成，准备启动游戏。'
         if ($script:UseGui) { Complete-Gui -DelayMs 1500 }
         Start-Game
@@ -3203,17 +3672,17 @@ try {
 } catch {
     $message = $_.Exception.Message
     if ($_.Exception -is [System.OperationCanceledException]) {
-        $message = '更新已取消。'
+        $message = (T '更新已取消。')
         Write-Log $message WARN
-        Set-FinalState -Success $false -Phase '已取消' -Message $message -Detail '未修改游戏文件。' -Hint '按 Esc 退出'
+        Set-FinalState -Success $false -Phase (T '已取消') -Message $message -Detail (T '未修改游戏文件。') -Hint (T '按 Esc 退出')
     } else {
         Write-Log ('更新失败: ' + $_.Exception.ToString()) ERROR
-        Set-FinalState -Success $false -Phase '更新失败' -Message $message -Detail '请查看日志了解详细原因。' -Hint '按 Esc 退出'
+        Set-FinalState -Success $false -Phase (T '更新失败') -Message $message -Detail (T '请查看日志了解详细原因。') -Hint (T '按 Esc 退出')
     }
     if ($script:UseGui) {
         Wait-GuiErrorDismiss
     } elseif ($script:LogFile) {
-        Write-Host ('日志: ' + $script:LogFile) -ForegroundColor DarkGray
+        Write-Host ((T '日志: ') + $script:LogFile) -ForegroundColor DarkGray
     }
     $exitCode = 1
 } finally {
